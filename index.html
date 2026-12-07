@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>score-slides</title>
+<style>
+  body {
+    font-family: system-ui, sans-serif;
+    margin: 16px;
+    background: #f4f4f4;
+    color: #222;
+  }
+  #editor {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+  }
+  #editor[hidden] { display: none; }
+  .pane { flex: 1; }
+  /* 원본은 실제 픽셀 크기로 그리고, 화면에는 줄여서 보여 준다 */
+  #source {
+    max-width: 100%;
+    border: 1px solid #aaa;
+    cursor: crosshair;
+    background: white;
+  }
+  textarea { width: 100%; font-family: monospace; }
+  #error { color: #c00; }
+  #output canvas {
+    display: block;
+    max-width: 100%;
+    margin: 8px 0;
+    border: 1px solid #aaa;
+    background: white;
+  }
+</style>
+</head>
+<body>
+  <h1>score-slides · 1단계: 수동 자르기</h1>
+
+  <input type="file" id="file" accept="image/*">
+
+  <section id="editor" hidden>
+    <div class="pane">
+      <p>원본 <span id="status"></span></p>
+      <canvas id="source"></canvas>
+    </div>
+    <div class="pane">
+      <p>
+        원본을 두 번 클릭하면(위 → 아래) 구간이 추가돼요. Esc로 취소.<br>
+        직접 고쳐도 돼요. 형식: 한 줄에 <code>시작y-끝y</code>
+      </p>
+      <textarea id="ranges" rows="8" placeholder="120-340&#10;400-620"></textarea>
+      <button id="cropBtn">자르기</button>
+      <p id="error"></p>
+    </div>
+  </section>
+
+  <section id="output"></section>
+
+<script>
+const fileInput = document.getElementById('file');
+const editor = document.getElementById('editor');
+const source = document.getElementById('source');
+const statusText = document.getElementById('status');
+const rangesBox = document.getElementById('ranges');
+const cropBtn = document.getElementById('cropBtn');
+const errorBox = document.getElementById('error');
+const output = document.getElementById('output');
+
+// 이보다 짧은 구간은 잘못 클릭한 것으로 보고 무시한다.
+// 화면 픽셀 기준이다. 이미지 해상도와 상관없이 "손으로 느끼는 거리"가 같도록.
+const MIN_BAND_SCREEN_PX = 15;
+
+let image = null;      // 불러온 원본 이미지
+let pendingTop = null; // 클릭으로 구간을 정할 때, 첫 번째 클릭의 y (원본 좌표)
+let hoverY = null;     // 지금 마우스가 있는 y (원본 좌표), 밖에 있으면 null
+
+// 1) 파일 고르기 → Image로 불러오기 → canvas에 원본 크기로 그리기
+fileInput.addEventListener('change', () => {
+  const file = fileInput.files[0];
+  if (!file) return;
+
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(url); // 다 불러왔으니 임시 주소는 해제
+    image = img;
+    source.width = img.naturalWidth;
+    source.height = img.naturalHeight;
+    editor.hidden = false;
+    output.innerHTML = '';
+    rangesBox.value = '';
+    pendingTop = null;
+    hoverY = null;
+    statusText.textContent = '';
+    render();
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    alert('이미지를 읽지 못했어요.');
+  };
+  img.src = url; // onload를 먼저 걸고 나서 src를 넣는다
+});
+
+// 원본 픽셀 / 화면 픽셀 비율 (canvas가 CSS로 줄어 보이므로 1보다 크다)
+function getScale() {
+  return source.height / source.getBoundingClientRect().height;
+}
+
+// 화면상의 마우스 위치 → 원본 이미지의 y 픽셀 좌표
+function toImageY(event) {
+  const rect = source.getBoundingClientRect();
+  return Math.round((event.clientY - rect.top) * getScale());
+}
+
+function isTooShort(top, bottom) {
+  return Math.abs(bottom - top) < MIN_BAND_SCREEN_PX * getScale();
+}
+
+// 2) 화면 다시 그리기: 원본 → 확정된 구간들 → 지금 고르는 중인 구간
+// 매번 원본부터 새로 그린다. 표시를 "지우는" 대신 처음부터 다시 그리는 방식.
+// (자를 때는 이 canvas가 아니라 원본 image를 쓰므로 표시가 결과에 섞이지 않는다)
+function render() {
+  if (!image) return;
+  const ctx = source.getContext('2d');
+  const s = getScale(); // 선 굵기·글자 크기를 화면 기준으로 일정하게 맞추는 데 쓴다
+
+  ctx.drawImage(image, 0, 0);
+
+  // 확정된 구간: 파란 반투명 띠 + 번호
+  const ranges = parseRangesLenient(rangesBox.value, image.naturalHeight);
+  ctx.font = `bold ${16 * s}px sans-serif`;
+  ctx.textBaseline = 'top';
+  ranges.forEach(({ top, bottom }, i) => {
+    ctx.fillStyle = 'rgba(30, 120, 255, 0.18)';
+    ctx.fillRect(0, top, source.width, bottom - top);
+    ctx.strokeStyle = 'rgb(30, 120, 255)';
+    ctx.lineWidth = 2 * s;
+    ctx.strokeRect(0, top, source.width, bottom - top);
+    ctx.fillStyle = 'rgb(30, 120, 255)';
+    ctx.fillText(String(i + 1), 4 * s, top + 4 * s);
+  });
+
+  // 고르는 중인 구간: 첫 클릭 ~ 현재 마우스 위치까지 미리보기
+  // 너무 짧으면(= 놓으면 무시될 구간) 빨간색으로 보여 준다
+  if (pendingTop !== null && hoverY !== null) {
+    const top = Math.min(pendingTop, hoverY);
+    const bottom = Math.max(pendingTop, hoverY);
+    const color = isTooShort(top, bottom) ? '220, 40, 40' : '255, 140, 0';
+    ctx.fillStyle = `rgba(${color}, 0.25)`;
+    ctx.fillRect(0, top, source.width, bottom - top);
+    ctx.strokeStyle = `rgb(${color})`;
+    ctx.lineWidth = 2 * s;
+    ctx.strokeRect(0, top, source.width, bottom - top);
+  } else if (hoverY !== null) {
+    // 아직 첫 클릭 전: 어디를 찍을지 가로 안내선만
+    ctx.strokeStyle = 'rgba(255, 140, 0, 0.8)';
+    ctx.lineWidth = 1 * s;
+    ctx.beginPath();
+    ctx.moveTo(0, hoverY);
+    ctx.lineTo(source.width, hoverY);
+    ctx.stroke();
+  }
+}
+
+source.addEventListener('mousemove', (e) => {
+  hoverY = toImageY(e);
+  if (pendingTop === null) {
+    statusText.textContent = `(y = ${hoverY})`;
+  } else {
+    statusText.textContent = `(${pendingTop} → ${hoverY}, 끝을 클릭하세요)`;
+  }
+  render();
+});
+
+source.addEventListener('mouseleave', () => {
+  hoverY = null;
+  render();
+});
+
+// 3) 클릭 두 번으로 구간 추가. 너무 짧으면 잘못 클릭한 걸로 보고 무시
+source.addEventListener('click', (e) => {
+  const y = toImageY(e);
+  if (pendingTop === null) {
+    pendingTop = y;
+    render();
+    return;
+  }
+  const top = Math.min(pendingTop, y);
+  const bottom = Math.max(pendingTop, y);
+  pendingTop = null;
+
+  if (isTooShort(top, bottom)) {
+    statusText.textContent = '(너무 짧아서 무시했어요)';
+    render();
+    return;
+  }
+  const sep = rangesBox.value && !rangesBox.value.endsWith('\n') ? '\n' : '';
+  rangesBox.value += `${sep}${top}-${bottom}\n`;
+  render();
+});
+
+// Esc: 고르던 구간 취소
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && pendingTop !== null) {
+    pendingTop = null;
+    statusText.textContent = '(취소했어요)';
+    render();
+  }
+});
+
+// 손으로 고친 내용도 바로 악보 위 표시에 반영
+rangesBox.addEventListener('input', render);
+
+// 한 줄("120-340")을 검사해서 {top, bottom} 또는 {error}를 돌려준다
+function parseRangeLine(line, maxY) {
+  const m = line.match(/^(\d+)\s*-\s*(\d+)$/);
+  if (!m) return { error: `형식이 틀렸어요: "${line}"` };
+  const top = Number(m[1]);
+  const bottom = Number(m[2]);
+  if (top >= bottom) return { error: '시작이 끝보다 작아야 해요.' };
+  if (bottom > maxY) return { error: `이미지 높이(${maxY})를 넘었어요.` };
+  return { top, bottom };
+}
+
+// 자르기용: 틀린 줄이 하나라도 있으면 그 줄 번호와 함께 에러
+function parseRanges(text, maxY) {
+  const ranges = [];
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line === '') continue;
+    const r = parseRangeLine(line, maxY);
+    if (r.error) throw new Error(`${i + 1}번째 줄: ${r.error}`);
+    ranges.push(r);
+  }
+  return ranges;
+}
+
+// 표시용: 입력 중이라 틀린 줄이 있어도 멀쩡한 줄은 그대로 보여 준다
+function parseRangesLenient(text, maxY) {
+  return text.split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line) => parseRangeLine(line, maxY))
+    .filter((r) => !r.error);
+}
+
+// 원본에서 [top, bottom) 가로 띠 하나를 잘라 새 canvas로 돌려준다
+function cropBand(img, top, bottom) {
+  const band = document.createElement('canvas');
+  band.width = img.naturalWidth;
+  band.height = bottom - top;
+  // drawImage(원본, 원본x, 원본y, 원본w, 원본h, 대상x, 대상y, 대상w, 대상h)
+  band.getContext('2d').drawImage(
+    img,
+    0, top, band.width, band.height,
+    0, 0, band.width, band.height
+  );
+  return band;
+}
+
+// 4) 자르기 버튼 → 잘린 띠들을 아래에 차례로 보여 준다
+cropBtn.addEventListener('click', () => {
+  errorBox.textContent = '';
+  output.innerHTML = '';
+  if (!image) return;
+
+  let ranges;
+  try {
+    ranges = parseRanges(rangesBox.value, image.naturalHeight);
+  } catch (err) {
+    errorBox.textContent = err.message;
+    return;
+  }
+  if (ranges.length === 0) {
+    errorBox.textContent = '자를 구간을 하나 이상 넣어 주세요.';
+    return;
+  }
+
+  for (const { top, bottom } of ranges) {
+    output.appendChild(cropBand(image, top, bottom));
+  }
+});
+</script>
+</body>
+</html>
