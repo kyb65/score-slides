@@ -54,16 +54,23 @@
     border: 1px solid #aaa;
   }
 
-  /* 슬라이드쇼: 화면 전체를 덮는 검은 판 위에 슬라이드 한 장 */
-  #show {
-    position: fixed;
-    inset: 0;
-    background: #000;
-    z-index: 10;
-    cursor: none;
+  #songName { font-size: 1.1em; font-weight: bold; width: 60%; }
+
+  /* 발표 조작 패널 */
+  #presenter {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+    padding: 12px;
+    margin-bottom: 12px;
+    background: white;
+    border: 1px solid #ccc;
   }
-  #show[hidden] { display: none; }
-  #showCanvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #presenter[hidden] { display: none; }
+  #mirror { width: 320px; flex: none; border: 1px solid #aaa; background: #000; }
+  #showState { font-weight: bold; margin: 8px 0; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 4px 0; }
+  .row input { width: 220px; }
 </style>
 </head>
 <body>
@@ -71,9 +78,30 @@
 
   <div id="top">
     <label>악보 추가 <input type="file" id="file" accept="image/*" multiple></label>
-    <button id="showBtn">▶ 슬라이드쇼</button>
+    <button id="openShowBtn">▶ 발표 창 열기</button>
   </div>
   <p id="topError" class="error"></p>
+
+  <!-- 발표 조작 패널: 발표 창이 열려 있을 때만 보인다 -->
+  <section id="presenter" hidden>
+    <canvas id="mirror" width="1920" height="1080" title="지금 발표 화면에 나가는 모습"></canvas>
+    <div>
+      <div class="row">
+        <button id="standbyBtn">대기화면 (B)</button>
+        <button id="prevBtn">◀ 이전</button>
+        <button id="nextBtn">다음 ▶</button>
+        <button id="restartBtn">처음부터</button>
+      </div>
+      <p id="showState"></p>
+      <div class="row">대기화면 윗줄 <input id="standbyLine1"></div>
+      <div class="row">대기화면 아랫줄 <input id="standbyLine2"></div>
+      <small>
+        발표 창을 발표 모니터로 끌어다 놓고, 발표 창을 더블클릭하면 전체화면이 돼요.<br>
+        키보드(이 창이나 발표 창 어디서든): → / PageDown / Space 다음, ← / PageUp 이전, B 대기화면 켜고 끄기<br>
+        곡 순서·구간을 바꿨다면 [처음부터]를 눌러야 반영돼요.
+      </small>
+    </div>
+  </section>
 
   <div id="main">
     <!-- 곡 목록: 파일 하나 = 곡 하나. 드래그로 순서 변경 -->
@@ -84,7 +112,7 @@
 
     <section id="editor" hidden>
       <div class="pane">
-        <p><b id="songName"></b> <span id="status"></span></p>
+        <p><input id="songName" title="곡 제목 (클릭해서 고치기)"> <span id="status"></span></p>
         <canvas id="source"></canvas>
       </div>
       <div class="pane">
@@ -113,13 +141,18 @@
     </section>
   </div>
 
-  <div id="show" hidden>
-    <canvas id="showCanvas" width="1920" height="1080"></canvas>
-  </div>
-
 <script>
 const fileInput = document.getElementById('file');
-const showBtn = document.getElementById('showBtn');
+const openShowBtn = document.getElementById('openShowBtn');
+const presenter = document.getElementById('presenter');
+const mirror = document.getElementById('mirror');
+const standbyBtn = document.getElementById('standbyBtn');
+const prevBtn = document.getElementById('prevBtn');
+const nextBtn = document.getElementById('nextBtn');
+const restartBtn = document.getElementById('restartBtn');
+const showState = document.getElementById('showState');
+const standbyLine1 = document.getElementById('standbyLine1');
+const standbyLine2 = document.getElementById('standbyLine2');
 const topError = document.getElementById('topError');
 const songList = document.getElementById('songList');
 const editor = document.getElementById('editor');
@@ -135,8 +168,6 @@ const rangesBox = document.getElementById('ranges');
 const previewBtn = document.getElementById('previewBtn');
 const errorBox = document.getElementById('error');
 const output = document.getElementById('output');
-const show = document.getElementById('show');
-const showCanvas = document.getElementById('showCanvas');
 
 // 이보다 짧은 구간은 잘못 클릭한 것으로 보고 무시한다.
 // 화면 픽셀 기준이다. 이미지 해상도와 상관없이 "손으로 느끼는 거리"가 같도록.
@@ -214,7 +245,7 @@ function renderList() {
 
     const name = document.createElement('span');
     name.className = 'name';
-    name.textContent = `${i + 1}. ${song.name}`;
+    name.textContent = `${i + 1}. ${song.name || '(제목 없음)'}`;
     const info = document.createElement('span');
     info.className = 'info';
     info.textContent = song.step === 'x' ? '좌우 미정' : `${slideCount(song)}장`;
@@ -279,13 +310,19 @@ function selectSong(song) {
   if (!song) { editor.hidden = true; return; }
 
   editor.hidden = false;
-  songName.textContent = song.name;
+  songName.value = song.name;
   source.width = song.image.naturalWidth;
   source.height = song.image.naturalHeight;
   rangesBox.value = song.rangesText;
   showStep();
   render();
 }
+
+// 곡 제목 고치기: 입력할 때마다 곡에 저장하고 목록에 반영
+songName.addEventListener('input', () => {
+  cur.name = songName.value.trim();
+  renderList();
+});
 
 // 지금 곡의 단계에 맞는 안내/입력칸을 보여 준다
 function showStep() {
@@ -587,85 +624,226 @@ previewBtn.addEventListener('click', () => {
   }
 });
 
-// ===== 5) 슬라이드쇼 =====
-// 곡 순서대로 각 곡의 구간을 이어 붙여 슬라이드 목록을 만든다.
-// 슬라이드는 { song, top, bottom }만 들고, 그림은 보여 줄 때 그린다.
+// ===== 5) 발표 =====
+// 발표 화면은 새 창(팝업)에 띄운다. 그 창을 HDMI로 연결한 발표 모니터로 옮겨 두고,
+// 조작은 이 창(내 노트북 화면)에서 한다.
+//
+// 새 창은 window.open('')으로 연 빈 문서라 이 페이지와 출처(origin)가 같다.
+// 그래서 이 창의 코드가 새 창의 DOM에 직접 canvas를 만들고 그 위에 그릴 수 있다.
+// 새 창에는 코드가 하나도 없고, 그리는 일은 전부 이 창이 한다.
+let showWin = null;     // 발표 창 (window 객체)
+let showCanvas = null;  // 발표 창 안의 canvas
+
+// 슬라이드 목록. 곡 순서대로 각 곡의 구간을 이어 붙인 것.
+// 슬라이드는 { song, top, bottom, part, parts }만 들고, 그림은 보여 줄 때 그린다.
 let deck = [];
 let deckIndex = 0;
+let standby = true;     // true면 대기화면, false면 deck[deckIndex]
+
+function displayName(song) {
+  return song.name || '(제목 없음)';
+}
 
 function buildDeck() {
   const slides = [];
   const problems = [];
   for (const song of songs) {
-    if (song.step !== 'y') { problems.push(`${song.name}: 좌우 여백을 아직 안 정했어요.`); continue; }
+    const name = displayName(song);
+    if (song.step !== 'y') { problems.push(`${name}: 좌우 여백을 아직 안 정했어요.`); continue; }
     let ranges;
     try {
       ranges = parseRanges(song.rangesText, song.image.naturalHeight);
     } catch (err) {
-      problems.push(`${song.name}: ${err.message}`);
+      problems.push(`${name}: ${err.message}`);
       continue;
     }
-    if (ranges.length === 0) { problems.push(`${song.name}: 자른 구간이 없어요.`); continue; }
-    for (const { top, bottom } of ranges) slides.push({ song, top, bottom });
+    if (ranges.length === 0) { problems.push(`${name}: 자른 구간이 없어요.`); continue; }
+    ranges.forEach(({ top, bottom }, k) => {
+      slides.push({ song, top, bottom, part: k + 1, parts: ranges.length });
+    });
   }
   return { slides, problems };
 }
 
-showBtn.addEventListener('click', () => {
-  if (songs.length === 0) { topError.textContent = '먼저 악보를 추가하세요.'; return; }
+// 덱을 새로 만든다. 덜 된 곡이 하나라도 있으면 만들지 않고 false.
+// 모임 중에 곡이 빠진 걸 늦게 알면 곤란하니까, 문제를 먼저 보여 준다
+function rebuildDeck() {
+  if (songs.length === 0) { topError.textContent = '먼저 악보를 추가하세요.'; return false; }
   const { slides, problems } = buildDeck();
-  // 한 곡이라도 덜 됐으면 시작하지 않는다. 모임 중에 곡이 빠진 걸 늦게 알면 곤란하니까
-  if (problems.length) { topError.textContent = problems.join('\n'); return; }
+  if (problems.length) { topError.textContent = problems.join('\n'); return false; }
   topError.textContent = '';
-
   deck = slides;
   deckIndex = 0;
-  show.hidden = false;
-  drawCurrentSlide();
-  // 전체화면은 사용자 동작(클릭) 안에서만 요청할 수 있다. 실패해도 창 안에서는 보인다
-  show.requestFullscreen?.().catch(() => {});
+  return true;
+}
+
+function isShowOpen() {
+  return showWin !== null && !showWin.closed;
+}
+
+openShowBtn.addEventListener('click', () => {
+  // 이미 열려 있으면 그 창을 앞으로 가져오기만 한다
+  if (isShowOpen()) { showWin.focus(); return; }
+
+  showWin = window.open('', 'score-slides-show', 'popup,width=960,height=540');
+  if (!showWin) {
+    topError.textContent = '새 창이 차단됐어요. 주소창 옆의 팝업 차단 아이콘에서 허용해 주세요.';
+    return;
+  }
+
+  // 새 창의 문서를 이 창에서 직접 꾸민다
+  const doc = showWin.document;
+  doc.title = '발표 화면';
+  doc.body.style.cssText = 'margin:0; background:#000; overflow:hidden; cursor:none;';
+  showCanvas = doc.createElement('canvas');
+  showCanvas.width = SLIDE_W;
+  showCanvas.height = SLIDE_H;
+  showCanvas.style.cssText = 'display:block; width:100vw; height:100vh; object-fit:contain;';
+  doc.body.replaceChildren(showCanvas);
+
+  // 발표 창에서 누른 키도 같은 함수로 처리한다 (발표 창에 포커스가 가 있을 때 대비)
+  doc.addEventListener('keydown', handleShowKey);
+  // 전체화면 요청은 그 창 안에서 일어난 사용자 동작으로만 할 수 있다. 그래서 발표 창 더블클릭으로
+  doc.addEventListener('dblclick', () => {
+    if (doc.fullscreenElement) doc.exitFullscreen();
+    else doc.documentElement.requestFullscreen().catch(() => {});
+  });
+
+  standby = true;
+  presenter.hidden = false;
+  drawShow();
+  watchShowClosed();
 });
 
-function drawCurrentSlide() {
-  const { song, top, bottom } = deck[deckIndex];
-  drawSlide(showCanvas.getContext('2d'), song, top, bottom);
+// 사용자가 발표 창을 닫으면 조작 패널도 숨긴다.
+// 다른 창이 닫혔는지 알려 주는 믿을 만한 이벤트가 없어서 1초마다 확인한다(폴링)
+function watchShowClosed() {
+  const timer = setInterval(() => {
+    if (isShowOpen()) return;
+    clearInterval(timer);
+    showWin = null;
+    showCanvas = null;
+    presenter.hidden = true;
+  }, 1000);
+}
+
+// 이 페이지를 닫거나 새로고침하면, 아무도 그려 주지 않는 발표 창도 같이 닫는다
+window.addEventListener('beforeunload', () => {
+  if (isShowOpen()) showWin.close();
+});
+
+// 대기화면: 어두운 배경 + 가운데 두 줄
+function drawStandby(ctx) {
+  ctx.fillStyle = '#0f1a2e';
+  ctx.fillRect(0, 0, SLIDE_W, SLIDE_H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#9fb3d9';
+  ctx.font = '500 64px sans-serif';
+  ctx.fillText(standbyLine1.value, SLIDE_W / 2, SLIDE_H / 2 - 70);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 110px sans-serif';
+  ctx.fillText(standbyLine2.value, SLIDE_W / 2, SLIDE_H / 2 + 60);
+  ctx.textAlign = 'start'; // 다른 곳에서 쓸 때 헷갈리지 않게 기본값으로 되돌림
+}
+
+// 지금 상태(대기화면 또는 슬라이드)를 ctx 하나에 그린다
+function drawCurrent(ctx) {
+  if (standby || deck.length === 0) drawStandby(ctx);
+  else {
+    const { song, top, bottom } = deck[deckIndex];
+    drawSlide(ctx, song, top, bottom);
+  }
+}
+
+// 발표 창과, 이 창의 미리보기(mirror)에 똑같이 그린다
+function drawShow() {
+  if (!isShowOpen()) return;
+  drawCurrent(showCanvas.getContext('2d'));
+  drawCurrent(mirror.getContext('2d'));
+
+  if (standby || deck.length === 0) {
+    showState.textContent = '지금: 대기화면';
+  } else {
+    const { song, part, parts } = deck[deckIndex];
+    showState.textContent =
+      `지금: ${displayName(song)} ${part}/${parts}  (전체 ${deckIndex + 1}/${deck.length})`;
+  }
+}
+
+// 대기화면 ↔ 슬라이드. 슬라이드로 돌아가면 보던 자리에서 이어서 보여 준다
+function toggleStandby() {
+  if (standby && deck.length === 0 && !rebuildDeck()) return;
+  standby = !standby;
+  drawShow();
 }
 
 function goTo(i) {
+  if (deck.length === 0 && !rebuildDeck()) return;
   deckIndex = Math.max(0, Math.min(deck.length - 1, i));
-  drawCurrentSlide();
+  standby = false;
+  drawShow();
 }
 
-function closeShow() {
-  show.hidden = true;
-  if (document.fullscreenElement) document.exitFullscreen();
+function step(delta) {
+  // 대기화면에서 다음/이전을 누르면 보던 슬라이드부터 다시 보여 준다
+  if (standby) goTo(deckIndex);
+  else goTo(deckIndex + delta);
 }
 
-// 전체화면에서 Esc를 누르면 브라우저가 전체화면을 먼저 풀어 버린다(keydown이 안 올 수 있음).
-// 그래서 "전체화면이 풀렸다"는 이벤트를 보고 슬라이드쇼도 같이 닫는다
-document.addEventListener('fullscreenchange', () => {
-  if (!document.fullscreenElement && !show.hidden) closeShow();
+standbyBtn.addEventListener('click', toggleStandby);
+prevBtn.addEventListener('click', () => step(-1));
+nextBtn.addEventListener('click', () => step(1));
+restartBtn.addEventListener('click', () => {
+  if (rebuildDeck()) goTo(0);
 });
 
-show.addEventListener('click', () => goTo(deckIndex + 1));
+// 대기화면 문구: 고치는 즉시 반영. 윗줄은 매주 같으니 브라우저에 기억해 둔다
+const STANDBY_KEY = 'score-slides.standbyLine1';
+function loadSaved(key, fallback) {
+  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+}
+function save(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* 저장이 막혀 있어도 동작은 한다 */ }
+}
+
+// 다가오는 주일(오늘이 일요일이면 오늘)의 날짜로 아랫줄 기본값을 만든다
+function upcomingSundayText() {
+  const d = new Date();
+  d.setDate(d.getDate() + (7 - d.getDay()) % 7); // getDay(): 일요일 = 0
+  return `${d.getMonth() + 1}월 ${d.getDate()}일 주일모임`;
+}
+
+standbyLine1.value = loadSaved(STANDBY_KEY, '네비게이토 명지대팀');
+standbyLine2.value = upcomingSundayText();
+standbyLine1.addEventListener('input', () => {
+  save(STANDBY_KEY, standbyLine1.value);
+  drawShow();
+});
+standbyLine2.addEventListener('input', drawShow);
 
 // ===== 키보드 =====
-document.addEventListener('keydown', (e) => {
-  if (!show.hidden) {
-    // 발표용 리모컨(프리젠터)은 보통 PageDown/PageUp을 보낸다
-    switch (e.key) {
-      case 'ArrowRight': case 'ArrowDown': case 'PageDown': case ' ': case 'Enter':
-        goTo(deckIndex + 1); break;
-      case 'ArrowLeft': case 'ArrowUp': case 'PageUp': case 'Backspace':
-        goTo(deckIndex - 1); break;
-      case 'Home': goTo(0); break;
-      case 'End': goTo(deck.length - 1); break;
-      case 'Escape': closeShow(); break;
-      default: return;
-    }
-    e.preventDefault();
-    return;
+// 발표 조작 키. 이 창과 발표 창 양쪽의 keydown이 여기로 온다
+function handleShowKey(e) {
+  if (!isShowOpen()) return false;
+  switch (e.key) {
+    case 'ArrowRight': case 'PageDown': case ' ':
+      step(1); break;
+    case 'ArrowLeft': case 'PageUp':
+      step(-1); break;
+    case 'b': case 'B':
+      toggleStandby(); break;
+    default:
+      return false;
   }
+  e.preventDefault();
+  return true;
+}
+
+document.addEventListener('keydown', (e) => {
+  // 제목·구간·대기화면 문구를 입력하는 중에는 키를 가로채지 않는다
+  const typing = e.target.matches('input, textarea');
+  if (!typing && handleShowKey(e)) return;
 
   // 편집 중: Esc로 고르던 구간 취소
   if (e.key === 'Escape' && pending !== null) {
