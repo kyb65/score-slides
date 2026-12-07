@@ -27,8 +27,10 @@
   }
   textarea { width: 100%; font-family: monospace; }
   #error { color: #c00; }
+  /* 슬라이드는 1920x1080으로 만들고 화면에는 줄여서 보여 준다 */
   #output canvas {
     display: block;
+    width: 640px;
     max-width: 100%;
     margin: 8px 0;
     border: 1px solid #aaa;
@@ -47,13 +49,26 @@
       <canvas id="source"></canvas>
     </div>
     <div class="pane">
-      <p>
-        원본을 두 번 클릭하면(위 → 아래) 구간이 추가돼요. Esc로 취소.<br>
-        직접 고쳐도 돼요. 형식: 한 줄에 <code>시작y-끝y</code>
-      </p>
-      <textarea id="ranges" rows="8" placeholder="120-340&#10;400-620"></textarea>
-      <button id="cropBtn">자르기</button>
-      <p id="error"></p>
+      <!-- ① 좌우 여백 단계 -->
+      <div id="stepX">
+        <p>
+          <b>① 좌우 여백 정하기</b> (파일마다 한 번)<br>
+          악보의 왼쪽 끝과 오른쪽 끝을 차례로 클릭하세요. Esc로 취소.
+        </p>
+        <button id="skipXBtn">여백 없이 진행</button>
+      </div>
+      <!-- ② 위아래 자르기 단계 -->
+      <div id="stepY" hidden>
+        <p>
+          <b>② 위아래 자르기</b> <span id="xInfo"></span>
+          <button id="redoXBtn">좌우 다시 정하기</button><br>
+          원본을 두 번 클릭하면(위 → 아래) 구간이 추가돼요. Esc로 취소.<br>
+          직접 고쳐도 돼요. 형식: 한 줄에 <code>시작y-끝y</code>
+        </p>
+        <textarea id="ranges" rows="8" placeholder="120-340&#10;400-620"></textarea>
+        <button id="cropBtn">자르기</button>
+        <p id="error"></p>
+      </div>
     </div>
   </section>
 
@@ -64,6 +79,11 @@ const fileInput = document.getElementById('file');
 const editor = document.getElementById('editor');
 const source = document.getElementById('source');
 const statusText = document.getElementById('status');
+const stepX = document.getElementById('stepX');
+const stepY = document.getElementById('stepY');
+const skipXBtn = document.getElementById('skipXBtn');
+const redoXBtn = document.getElementById('redoXBtn');
+const xInfo = document.getElementById('xInfo');
 const rangesBox = document.getElementById('ranges');
 const cropBtn = document.getElementById('cropBtn');
 const errorBox = document.getElementById('error');
@@ -73,11 +93,25 @@ const output = document.getElementById('output');
 // 화면 픽셀 기준이다. 이미지 해상도와 상관없이 "손으로 느끼는 거리"가 같도록.
 const MIN_BAND_SCREEN_PX = 15;
 
-let image = null;      // 불러온 원본 이미지
-let pendingTop = null; // 클릭으로 구간을 정할 때, 첫 번째 클릭의 y (원본 좌표)
-let hoverY = null;     // 지금 마우스가 있는 y (원본 좌표), 밖에 있으면 null
+// 발표 화면 비율과 결과 슬라이드 크기. 구간 하나 = 슬라이드 한 장
+const SLIDE_W = 1920;
+const SLIDE_H = 1080;
+const LETTERBOX_COLOR = '#000';
 
-// 1) 파일 고르기 → Image로 불러오기 → canvas에 원본 크기로 그리기
+let image = null;   // 불러온 원본 이미지
+
+// 단계: 'x' = 좌우 여백 정하기, 'y' = 위아래 자르기
+// 두 단계 모두 "클릭 두 번으로 구간 정하기"라서 아래 두 변수를 같이 쓴다.
+// 값은 지금 단계의 축 좌표다('x' 단계면 x, 'y' 단계면 y). 모두 원본 픽셀 기준.
+let step = 'x';
+let pending = null; // 첫 번째 클릭 위치
+let hover = null;   // 지금 마우스 위치, 캔버스 밖이면 null
+
+// 좌우 여백을 뺀 악보 영역 [left, right). 파일마다 한 번 정하고 모든 슬라이드에 똑같이 쓴다
+let left = 0;
+let right = 0;
+
+// 1) 파일 고르기 → Image로 불러오기 → 좌우 여백 단계부터 시작
 fileInput.addEventListener('change', () => {
   const file = fileInput.files[0];
   if (!file) return;
@@ -92,10 +126,8 @@ fileInput.addEventListener('change', () => {
     editor.hidden = false;
     output.innerHTML = '';
     rangesBox.value = '';
-    pendingTop = null;
-    hoverY = null;
-    statusText.textContent = '';
-    render();
+    errorBox.textContent = '';
+    enterStepX();
   };
   img.onerror = () => {
     URL.revokeObjectURL(url);
@@ -104,22 +136,62 @@ fileInput.addEventListener('change', () => {
   img.src = url; // onload를 먼저 걸고 나서 src를 넣는다
 });
 
+function enterStepX() {
+  step = 'x';
+  pending = null;
+  hover = null;
+  left = 0;
+  right = image.naturalWidth;
+  stepX.hidden = false;
+  stepY.hidden = true;
+  statusText.textContent = '';
+  render();
+}
+
+function enterStepY() {
+  step = 'y';
+  pending = null;
+  hover = null;
+  stepX.hidden = true;
+  stepY.hidden = false;
+  xInfo.textContent = `(좌우: ${left} ~ ${right})`;
+  statusText.textContent = '';
+  render();
+}
+
+skipXBtn.addEventListener('click', () => {
+  left = 0;
+  right = image.naturalWidth;
+  enterStepY();
+});
+
+// 좌우를 다시 정해도 위아래 구간(y)은 그대로 둔다. 서로 다른 축이라 영향이 없다
+redoXBtn.addEventListener('click', enterStepX);
+
 // 원본 픽셀 / 화면 픽셀 비율 (canvas가 CSS로 줄어 보이므로 1보다 크다)
+// 가로세로 비율을 유지한 채 줄어들므로 x, y 어느 쪽으로 재도 같다
 function getScale() {
   return source.height / source.getBoundingClientRect().height;
 }
 
-// 화면상의 마우스 위치 → 원본 이미지의 y 픽셀 좌표
-function toImageY(event) {
+// 화면상의 마우스 위치 → 지금 단계 축의 원본 픽셀 좌표
+function toImageCoord(event) {
   const rect = source.getBoundingClientRect();
-  return Math.round((event.clientY - rect.top) * getScale());
+  const screen = step === 'x' ? event.clientX - rect.left : event.clientY - rect.top;
+  return Math.round(screen * getScale());
 }
 
-function isTooShort(top, bottom) {
-  return Math.abs(bottom - top) < MIN_BAND_SCREEN_PX * getScale();
+function isTooShort(a, b) {
+  return Math.abs(b - a) < MIN_BAND_SCREEN_PX * getScale();
 }
 
-// 2) 화면 다시 그리기: 원본 → 확정된 구간들 → 지금 고르는 중인 구간
+// 악보 폭(좌우 여백 제외)을 화면 폭에 꽉 맞췄을 때 16:9 화면에 들어가는 최대 높이.
+// 이보다 긴 구간도 슬라이드는 되지만, 높이에 맞춰 줄어들어 좌우에 레터박스가 생긴다.
+function maxFitHeight() {
+  return (right - left) * SLIDE_H / SLIDE_W;
+}
+
+// 2) 화면 다시 그리기: 원본을 깔고 그 위에 단계별 표시를 얹는다
 // 매번 원본부터 새로 그린다. 표시를 "지우는" 대신 처음부터 다시 그리는 방식.
 // (자를 때는 이 canvas가 아니라 원본 image를 쓰므로 표시가 결과에 섞이지 않는다)
 function render() {
@@ -128,84 +200,154 @@ function render() {
   const s = getScale(); // 선 굵기·글자 크기를 화면 기준으로 일정하게 맞추는 데 쓴다
 
   ctx.drawImage(image, 0, 0);
-
-  // 확정된 구간: 파란 반투명 띠 + 번호
-  const ranges = parseRangesLenient(rangesBox.value, image.naturalHeight);
   ctx.font = `bold ${16 * s}px sans-serif`;
+  if (step === 'x') renderStepX(ctx, s);
+  else renderStepY(ctx, s);
+}
+
+// 세로선 하나 (x 단계 안내선, 좌우 경계선)
+function vLine(ctx, x, color, width) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.beginPath();
+  ctx.moveTo(x, 0);
+  ctx.lineTo(x, source.height);
+  ctx.stroke();
+}
+
+// 잘려 나갈 좌우 여백을 회색으로 덮는다
+function shadeOutside(ctx, l, r) {
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+  ctx.fillRect(0, 0, l, source.height);
+  ctx.fillRect(r, 0, source.width - r, source.height);
+}
+
+function renderStepX(ctx, s) {
+  if (pending !== null && hover !== null) {
+    // 첫 클릭 ~ 마우스 사이가 남을 영역. 너무 좁으면 빨간색(놓으면 무시됨)
+    const l = Math.min(pending, hover);
+    const r = Math.max(pending, hover);
+    const color = isTooShort(l, r) ? 'rgb(220, 40, 40)' : 'rgb(255, 140, 0)';
+    shadeOutside(ctx, l, r);
+    vLine(ctx, l, color, 2 * s);
+    vLine(ctx, r, color, 2 * s);
+  } else if (pending !== null) {
+    vLine(ctx, pending, 'rgb(255, 140, 0)', 2 * s);
+  } else if (hover !== null) {
+    vLine(ctx, hover, 'rgba(255, 140, 0, 0.8)', 1 * s);
+  }
+}
+
+function renderStepY(ctx, s) {
+  const w = right - left;
+  shadeOutside(ctx, left, right);
+
+  // 확정된 구간: 파란 반투명 띠 + 번호 (16:9보다 길면 그렇다고 적어 준다)
+  const ranges = parseRangesLenient(rangesBox.value, image.naturalHeight);
   ctx.textBaseline = 'top';
   ranges.forEach(({ top, bottom }, i) => {
     ctx.fillStyle = 'rgba(30, 120, 255, 0.18)';
-    ctx.fillRect(0, top, source.width, bottom - top);
+    ctx.fillRect(left, top, w, bottom - top);
     ctx.strokeStyle = 'rgb(30, 120, 255)';
     ctx.lineWidth = 2 * s;
-    ctx.strokeRect(0, top, source.width, bottom - top);
+    ctx.strokeRect(left, top, w, bottom - top);
     ctx.fillStyle = 'rgb(30, 120, 255)';
-    ctx.fillText(String(i + 1), 4 * s, top + 4 * s);
+    const tall = bottom - top > maxFitHeight() ? ' (16:9보다 김 → 작게 표시됨)' : '';
+    ctx.fillText(`${i + 1}${tall}`, left + 4 * s, top + 4 * s);
   });
 
-  // 고르는 중인 구간: 첫 클릭 ~ 현재 마우스 위치까지 미리보기
-  // 너무 짧으면(= 놓으면 무시될 구간) 빨간색으로 보여 준다
-  if (pendingTop !== null && hoverY !== null) {
-    const top = Math.min(pendingTop, hoverY);
-    const bottom = Math.max(pendingTop, hoverY);
+  if (pending !== null && hover !== null) {
+    // 고르는 중인 구간: 첫 클릭 ~ 현재 마우스 위치까지 미리보기
+    // 너무 짧으면(= 놓으면 무시될 구간) 빨간색으로 보여 준다
+    const top = Math.min(pending, hover);
+    const bottom = Math.max(pending, hover);
     const color = isTooShort(top, bottom) ? '220, 40, 40' : '255, 140, 0';
     ctx.fillStyle = `rgba(${color}, 0.25)`;
-    ctx.fillRect(0, top, source.width, bottom - top);
+    ctx.fillRect(left, top, w, bottom - top);
     ctx.strokeStyle = `rgb(${color})`;
     ctx.lineWidth = 2 * s;
-    ctx.strokeRect(0, top, source.width, bottom - top);
-  } else if (hoverY !== null) {
+    ctx.strokeRect(left, top, w, bottom - top);
+
+    // 16:9 가이드라인: 첫 클릭에서 이 점선까지가 화면에 꽉 차는 최대 높이.
+    // 마우스를 위로 끌면 위쪽에, 아래로 끌면 아래쪽에 그린다.
+    const dir = hover >= pending ? 1 : -1;
+    const guideY = pending + dir * maxFitHeight();
+    ctx.strokeStyle = 'rgb(0, 170, 90)';
+    ctx.lineWidth = 2 * s;
+    ctx.setLineDash([10 * s, 6 * s]);
+    ctx.beginPath();
+    ctx.moveTo(left, guideY);
+    ctx.lineTo(right, guideY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgb(0, 170, 90)';
+    ctx.textBaseline = dir > 0 ? 'bottom' : 'top';
+    ctx.fillText('16:9 한계', left + 4 * s, guideY - dir * 4 * s);
+  } else if (hover !== null) {
     // 아직 첫 클릭 전: 어디를 찍을지 가로 안내선만
     ctx.strokeStyle = 'rgba(255, 140, 0, 0.8)';
     ctx.lineWidth = 1 * s;
     ctx.beginPath();
-    ctx.moveTo(0, hoverY);
-    ctx.lineTo(source.width, hoverY);
+    ctx.moveTo(left, hover);
+    ctx.lineTo(right, hover);
     ctx.stroke();
   }
 }
 
 source.addEventListener('mousemove', (e) => {
-  hoverY = toImageY(e);
-  if (pendingTop === null) {
-    statusText.textContent = `(y = ${hoverY})`;
+  hover = toImageCoord(e);
+  const axis = step; // 'x' 또는 'y'
+  if (pending === null) {
+    statusText.textContent = `(${axis} = ${hover})`;
   } else {
-    statusText.textContent = `(${pendingTop} → ${hoverY}, 끝을 클릭하세요)`;
+    const what = step === 'x' ? '오른쪽 끝' : '끝';
+    statusText.textContent = `(${pending} → ${hover}, ${what}을 클릭하세요)`;
   }
   render();
 });
 
 source.addEventListener('mouseleave', () => {
-  hoverY = null;
+  hover = null;
   render();
 });
 
-// 3) 클릭 두 번으로 구간 추가. 너무 짧으면 잘못 클릭한 걸로 보고 무시
+// 3) 클릭 두 번으로 구간 정하기. 너무 짧으면 잘못 클릭한 걸로 보고 무시
+//    x 단계: 좌우 경계를 정하고 y 단계로 넘어간다
+//    y 단계: 위아래 구간을 목록에 추가한다
 source.addEventListener('click', (e) => {
-  const y = toImageY(e);
-  if (pendingTop === null) {
-    pendingTop = y;
+  const v = toImageCoord(e);
+  if (pending === null) {
+    pending = v;
     render();
     return;
   }
-  const top = Math.min(pendingTop, y);
-  const bottom = Math.max(pendingTop, y);
-  pendingTop = null;
+  const a = Math.min(pending, v);
+  const b = Math.max(pending, v);
+  pending = null;
 
-  if (isTooShort(top, bottom)) {
+  if (isTooShort(a, b)) {
     statusText.textContent = '(너무 짧아서 무시했어요)';
     render();
     return;
   }
+
+  if (step === 'x') {
+    // 캔버스 가장자리 바깥을 찍었을 때를 대비해 이미지 범위 안으로 자른다
+    left = Math.max(0, a);
+    right = Math.min(image.naturalWidth, b);
+    enterStepY();
+    return;
+  }
+
   const sep = rangesBox.value && !rangesBox.value.endsWith('\n') ? '\n' : '';
-  rangesBox.value += `${sep}${top}-${bottom}\n`;
+  rangesBox.value += `${sep}${a}-${b}\n`;
   render();
 });
 
 // Esc: 고르던 구간 취소
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && pendingTop !== null) {
-    pendingTop = null;
+  if (e.key === 'Escape' && pending !== null) {
+    pending = null;
     statusText.textContent = '(취소했어요)';
     render();
   }
@@ -248,21 +390,34 @@ function parseRangesLenient(text, maxY) {
     .filter((r) => !r.error);
 }
 
-// 원본에서 [top, bottom) 가로 띠 하나를 잘라 새 canvas로 돌려준다
-function cropBand(img, top, bottom) {
-  const band = document.createElement('canvas');
-  band.width = img.naturalWidth;
-  band.height = bottom - top;
+// 원본에서 [left, right) × [top, bottom) 영역을 잘라 16:9 슬라이드 한 장으로 만든다.
+// 비율을 유지한 채 슬라이드 안에 들어가는 가장 큰 크기로 키우고(contain),
+// 남는 공간은 레터박스 색으로 채운다.
+function makeSlide(img, top, bottom) {
+  const slide = document.createElement('canvas');
+  slide.width = SLIDE_W;
+  slide.height = SLIDE_H;
+  const ctx = slide.getContext('2d');
+
+  ctx.fillStyle = LETTERBOX_COLOR;
+  ctx.fillRect(0, 0, SLIDE_W, SLIDE_H);
+
+  const bandW = right - left;
+  const bandH = bottom - top;
+  // 가로로 맞출 때와 세로로 맞출 때의 배율 중 작은 쪽을 써야 넘치지 않는다
+  const fit = Math.min(SLIDE_W / bandW, SLIDE_H / bandH);
+  const drawW = bandW * fit;
+  const drawH = bandH * fit;
+  const x = (SLIDE_W - drawW) / 2;
+  const y = (SLIDE_H - drawH) / 2;
+
+  ctx.imageSmoothingQuality = 'high';
   // drawImage(원본, 원본x, 원본y, 원본w, 원본h, 대상x, 대상y, 대상w, 대상h)
-  band.getContext('2d').drawImage(
-    img,
-    0, top, band.width, band.height,
-    0, 0, band.width, band.height
-  );
-  return band;
+  ctx.drawImage(img, left, top, bandW, bandH, x, y, drawW, drawH);
+  return slide;
 }
 
-// 4) 자르기 버튼 → 잘린 띠들을 아래에 차례로 보여 준다
+// 4) 자르기 버튼 → 구간마다 16:9 슬라이드를 만들어 아래에 차례로 보여 준다
 cropBtn.addEventListener('click', () => {
   errorBox.textContent = '';
   output.innerHTML = '';
@@ -281,7 +436,7 @@ cropBtn.addEventListener('click', () => {
   }
 
   for (const { top, bottom } of ranges) {
-    output.appendChild(cropBand(image, top, bottom));
+    output.appendChild(makeSlide(image, top, bottom));
   }
 });
 </script>
