@@ -54,6 +54,8 @@
   }
   textarea { width: 100%; font-family: monospace; }
   .error { color: #c00; white-space: pre-line; }
+  #autoInfo { white-space: pre-line; }
+  #autoInfo.warn { color: #c60; font-weight: bold; }
   /* 슬라이드는 1920x1080으로 만들고 화면에는 줄여서 보여 준다 */
   #output canvas {
     display: block;
@@ -158,7 +160,9 @@
               <b>① 좌우 여백 정하기</b> (파일마다 한 번)<br>
               악보의 왼쪽 끝과 오른쪽 끝을 차례로 클릭하세요. Esc로 취소.
             </p>
+            <button id="autoXBtn">오선 범위로 자동</button>
             <button id="skipXBtn">여백 없이 진행</button>
+            <p id="autoXInfo" class="error"></p>
           </div>
           <!-- ② 위아래 자르기 단계 -->
           <div id="stepY" hidden>
@@ -166,8 +170,17 @@
               <b>② 위아래 자르기</b> <span id="xInfo"></span>
               <button id="redoXBtn">좌우 다시 정하기</button><br>
               원본을 두 번 클릭하면(위 → 아래) 구간이 추가돼요. Esc로 취소.<br>
-              직접 고쳐도 돼요. 형식: 한 줄에 <code>시작y-끝y</code>
+              직접 고쳐도 돼요. 형식: 한 줄에 <code>시작y-끝y</code> (한 줄 = 슬라이드 한 장)
             </p>
+            <div class="row">
+              <button id="autoSplitBtn">오선 자동 인식으로 나누기</button>
+              한 장에 최대
+              <select id="maxPerSlide">
+                <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+              </select>
+              줄
+            </div>
+            <p id="autoInfo"></p>
             <textarea id="ranges" rows="8" placeholder="120-340&#10;400-620"></textarea>
             <button id="previewBtn">이 곡 미리보기</button>
             <p id="error" class="error"></p>
@@ -196,6 +209,8 @@
      이 페이지 안에서 PDF를 해석한다. file://로 연 페이지에서는 브라우저가 Worker를 막기 때문 -->
 <script src="vendor/pdfjs/pdf.min.js"></script>
 <script src="vendor/pdfjs/pdf.worker.min.js"></script>
+<!-- 오선 인식. staff-demo.html과 같은 코드를 쓴다 -->
+<script src="staff-detect.js"></script>
 <!-- 악보 제목 OCR(Tesseract.js). 인터넷에서 불러온다(CDN).
      async: 이 파일을 받는 동안 페이지가 기다리지 않게. 인터넷이 없으면 OCR만 안 되고 나머지는 그대로 동작 -->
 <script async src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
@@ -235,6 +250,11 @@ const redoXBtn = $('redoXBtn');
 const xInfo = $('xInfo');
 const rangesBox = $('ranges');
 const previewBtn = $('previewBtn');
+const autoSplitBtn = $('autoSplitBtn');
+const maxPerSlide = $('maxPerSlide');
+const autoInfo = $('autoInfo');
+const autoXBtn = $('autoXBtn');
+const autoXInfo = $('autoXInfo');
 const errorBox = $('error');
 const output = $('output');
 const mediaEditor = $('mediaEditor');
@@ -256,7 +276,8 @@ const LETTERBOX_COLOR = '#000';
 // ===== 데이터 =====
 // 모임 순서 = items 배열. 항목은 세 종류이고, 공통으로 type과 name을 가진다.
 //   악보:   { type: 'score',   name, image, step: 'x'|'y', left, right, rangesText,
-//             nameEdited, ocr }   nameEdited = 사용자가 제목을 직접 고쳤는지, ocr = 제목 인식 상태
+//             nameEdited, ocr,    nameEdited = 사용자가 제목을 직접 고쳤는지, ocr = 제목 인식 상태
+//             auto }              auto = 마지막 자동 나누기 결과 { ranges, info, warn, dirtyYs }
 //   영상:   { type: 'video',   name, url }        url = 영상 파일의 blob 주소
 //   유튜브: { type: 'youtube', name, videoId, link }
 //   PDF:    { type: 'pdf',     name, pages }    pages = 쪽마다 미리 그려 둔 canvas 배열
@@ -338,6 +359,7 @@ async function fileToItem(file) {
     rangesText: '',
     nameEdited: false,
     ocr: null, // null | 'running' | 'done' | 'failed'
+    auto: null,
   };
 }
 
@@ -355,6 +377,10 @@ fileInput.addEventListener('change', async () => {
     if (r.status === 'rejected') failed.push(r.reason.message);
     else added.push(r.value);
   });
+  // 새 악보는 좌우·위아래를 자동으로 정해 둔다 (목록에 바로 "N장"이 뜨게)
+  for (const item of added) {
+    if (item.type === 'score') autoPrepare(item);
+  }
   items.push(...added);
   topError.textContent = failed.join('\n');
 
@@ -619,6 +645,7 @@ function selectItem(item) {
   output.innerHTML = '';
   errorBox.textContent = '';
   statusText.textContent = '';
+  autoXInfo.textContent = '';
   mediaPreview.pause();
   mediaPreview.removeAttribute('src');
   mediaPreview.load();
@@ -679,13 +706,152 @@ function showStep() {
   stepX.hidden = cur.step !== 'x';
   stepY.hidden = cur.step !== 'y';
   xInfo.textContent = `(좌우: ${cur.left} ~ ${cur.right})`;
+  showAutoInfo();
 }
+
+// ===== 4-1) 오선 자동 인식으로 나누기 =====
+// 1) 좌우 여백 안쪽만 잘라 오선 인식(staff-detect.js) → 오선마다 조각 하나
+// 2) 조각들을 위에서부터 묶어 슬라이드로: 16:9 화면에 꽉 차는 높이와 "한 장에 최대 N줄"을 넘지 않게
+// 결과는 지금처럼 구간 칸에 "시작y-끝y" 줄로 채운다. 그래서 틀린 곳은 손으로 고치면 된다
+const MAX_PER_SLIDE_KEY = 'score-slides.maxPerSlide';
+maxPerSlide.value = loadSaved(MAX_PER_SLIDE_KEY, '4');
+
+// 조각 n개 → 슬라이드별 조각 번호 묶음 [[0,1,2], [3,4], ...] (위에서부터 이어진 묶음만)
+// spanHeight(i, j) = i번~j번 조각을 한 장에 담았을 때의 높이 (위아래 여백을 걷어 낸 높이)
+// 먼저 앞에서부터 꽉꽉 채워(greedy) 최소 장수 k를 구한다.
+// 그런데 그대로 쓰면 7줄 → 3+3+1처럼 마지막 장이 휑할 수 있어서,
+// 같은 k장으로 줄 수를 고르게(3+2+2) 나눠 보고, 그게 화면에 들어가면 그걸 쓴다
+function packBands(n, spanHeight, maxH, maxPer) {
+  const greedy = [];
+  let group = [];
+  for (let i = 0; i < n; i++) {
+    if (group.length && (spanHeight(group[0], i) > maxH || group.length >= maxPer)) {
+      greedy.push(group);
+      group = [];
+    }
+    group.push(i);
+  }
+  if (group.length) greedy.push(group);
+
+  const k = greedy.length;
+  const even = [];
+  let start = 0;
+  for (let g = 0; g < k; g++) {
+    const size = Math.floor(n / k) + (g < n % k ? 1 : 0);
+    even.push(Array.from({ length: size }, (_, j) => start + j));
+    start += size;
+  }
+  const fits = even.every((gr) => gr.length <= maxPer
+    && (gr.length === 1 || spanHeight(gr[0], gr[gr.length - 1]) <= maxH));
+  return fits ? even : greedy;
+}
+
+function autoSplit(item) {
+  // 좌우 여백 안쪽만 본다. 종이 가장자리 그림자 등이 오선 인식을 방해하지 않게
+  const W = item.right - item.left;
+  const H = item.image.naturalHeight;
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const g = c.getContext('2d');
+  g.drawImage(item.image, item.left, 0, W, H, 0, 0, W, H);
+  const r = analyze(g.getImageData(0, 0, W, H), STAFF_DEFAULTS);
+
+  if (r.staves.length === 0) {
+    item.auto = { ranges: null, info: '오선을 찾지 못했어요. 원본을 클릭해서 직접 나눠 주세요.', warn: true, dirtyYs: [] };
+    return;
+  }
+
+  // i번~j번 조각을 한 장에 담을 때의 구간. 위아래 흰 여백은 걷어 내서 악보가 화면에 크게 나오게 한다
+  const pad = Math.round(r.spacing * 0.5);
+  const span = (i, j) => trimRange(r.cutProj, r.quietMax, r.cuts[i].y, r.cuts[j + 1].y, pad);
+  const spanHeight = (i, j) => { const [a, b] = span(i, j); return b - a; };
+  const groups = packBands(r.cuts.length - 1, spanHeight, maxFitHeight(item), Number(maxPerSlide.value));
+  item.rangesText = groups.map((gr) => span(gr[0], gr[gr.length - 1]).join('-')).join('\n') + '\n';
+
+  // 깨끗이 못 자른 곳 중 실제로 슬라이드 경계가 된 곳만 경고한다.
+  // 한 장 안에 같이 묶인 오선 사이는 자르지 않으니 상관없다
+  const boundaries = new Set(groups.flatMap((gr) => [gr[0], gr[gr.length - 1] + 1]));
+  const dirtyYs = r.cuts.filter((cut, i) => !cut.clean && boundaries.has(i)).map((cut) => cut.y);
+
+  let info = `오선 ${r.staves.length}줄을 찾아 슬라이드 ${groups.length}장으로 나눴어요 `
+    + `(${groups.map((gr) => gr.length).join('+')}줄).`;
+  if (dirtyYs.length) {
+    info += `\n⚠ 표시한 경계(y = ${dirtyYs.join(', ')})는 곧은 선으로 깨끗이 못 잘라서 내용이 조금 걸쳐요. 확인해 주세요.`;
+  }
+  item.auto = { ranges: item.rangesText, info, warn: dirtyYs.length > 0, dirtyYs };
+}
+
+// 좌우 자동: 이미지 전체에서 오선을 찾고, 오선이 실제로 시작하고 끝나는 곳을 좌우 경계로.
+// 오선 간격만큼 여유를 둔다(첫 음표·끝 세로줄이 경계에 딱 붙지 않게). 못 찾으면 false
+function autoMargins(item) {
+  const W = item.image.naturalWidth;
+  const H = item.image.naturalHeight;
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const g = c.getContext('2d');
+  g.drawImage(item.image, 0, 0);
+  const r = analyze(g.getImageData(0, 0, W, H), STAFF_DEFAULTS);
+  const ext = r.staves.length ? staffHorizontalExtent(r) : null;
+  if (!ext) return false;
+  const pad = Math.round(r.spacing);
+  item.left = Math.max(0, ext.x0 - pad);
+  item.right = Math.min(W, ext.x1 + pad);
+  return true;
+}
+
+// 새 악보를 올리면: 좌우 자동 → 위아래 자동. 둘 다 사용자가 나중에 고칠 수 있다
+function autoPrepare(item) {
+  if (!autoMargins(item)) return; // 오선을 못 찾으면 ① 단계에 그대로 두고 손으로 하게 한다
+  item.step = 'y';
+  autoSplit(item);
+}
+
+// ① 단계의 [오선 범위로 자동] 버튼
+autoXBtn.addEventListener('click', () => {
+  if (!autoMargins(cur)) {
+    autoXInfo.textContent = '오선을 찾지 못했어요. 왼쪽 끝과 오른쪽 끝을 직접 클릭해 주세요.';
+    return;
+  }
+  autoXInfo.textContent = '';
+  enterStepY();
+});
+
+// 지금 곡에 자동 나누기를 하고 화면에 반영
+function runAutoSplit() {
+  autoSplit(cur);
+  rangesBox.value = cur.rangesText;
+  output.innerHTML = '';
+  showAutoInfo();
+  renderList();
+  render();
+}
+
+function showAutoInfo() {
+  const a = cur?.type === 'score' ? cur.auto : null;
+  autoInfo.textContent = a ? a.info : '';
+  autoInfo.className = a?.warn ? 'warn' : '';
+}
+
+autoSplitBtn.addEventListener('click', () => {
+  if (cur.rangesText.trim() && cur.rangesText !== cur.auto?.ranges
+    && !confirm('직접 나눈 구간을 지우고 자동으로 다시 나눌까요?')) return;
+  runAutoSplit();
+});
+
+// 최대 줄 수를 바꾸면 기억해 두고, 지금 구간이 손대지 않은 자동 결과면 바로 다시 나눈다
+maxPerSlide.addEventListener('change', () => {
+  save(MAX_PER_SLIDE_KEY, maxPerSlide.value);
+  if (cur?.type === 'score' && cur.step === 'y' && cur.rangesText === cur.auto?.ranges) runAutoSplit();
+});
 
 function enterStepX() {
   cur.step = 'x';
   cur.left = 0;
   cur.right = cur.image.naturalWidth;
   pending = null;
+  autoXInfo.textContent = '';
   showStep();
   renderList();
   render();
@@ -697,6 +863,8 @@ function enterStepY() {
   showStep();
   renderList();
   render();
+  // 처음 위아래 단계에 들어왔으면(구간이 비어 있으면) 자동으로 나눠 둔다
+  if (!cur.rangesText.trim()) runAutoSplit();
 }
 
 skipXBtn.addEventListener('click', () => {
@@ -796,6 +964,23 @@ function renderStepY(ctx, s) {
     const tall = bottom - top > maxFitHeight(cur) ? ' (16:9보다 김 → 작게 표시됨)' : '';
     ctx.fillText(`${i + 1}${tall}`, left + 4 * s, top + 4 * s);
   });
+
+  // 자동 나누기에서 깨끗이 못 자른 경계: 아직 그 자리가 구간 경계로 남아 있으면 자주색으로 표시
+  const dirty = cur.auto?.dirtyYs ?? [];
+  const edges = new Set(ranges.flatMap((r) => [r.top, r.bottom]));
+  ctx.strokeStyle = 'rgb(200, 0, 200)';
+  ctx.fillStyle = 'rgb(200, 0, 200)';
+  ctx.lineWidth = 3 * s;
+  ctx.setLineDash([10 * s, 6 * s]);
+  ctx.textBaseline = 'bottom';
+  for (const y of dirty.filter((y) => edges.has(y))) {
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
+    ctx.stroke();
+    ctx.fillText('⚠ 내용이 걸침', right - 140 * s, y - 2 * s);
+  }
+  ctx.setLineDash([]);
 
   if (pending !== null && hover !== null) {
     // 고르는 중인 구간: 첫 클릭 ~ 현재 마우스 위치까지 미리보기
