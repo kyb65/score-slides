@@ -142,6 +142,7 @@
       <p>
         <input id="itemName" title="제목 (클릭해서 고치기)">
         <span id="kindLabel"></span>
+        <button id="ocrBtn" hidden title="악보 상단의 제목을 글자 인식으로 읽어 와요">제목 인식</button>
         <span id="status"></span>
       </p>
 
@@ -195,6 +196,9 @@
      이 페이지 안에서 PDF를 해석한다. file://로 연 페이지에서는 브라우저가 Worker를 막기 때문 -->
 <script src="vendor/pdfjs/pdf.min.js"></script>
 <script src="vendor/pdfjs/pdf.worker.min.js"></script>
+<!-- 악보 제목 OCR(Tesseract.js). 인터넷에서 불러온다(CDN).
+     async: 이 파일을 받는 동안 페이지가 기다리지 않게. 인터넷이 없으면 OCR만 안 되고 나머지는 그대로 동작 -->
+<script async src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const fileInput = $('file');
@@ -220,6 +224,7 @@ const itemList = $('itemList');
 const detail = $('detail');
 const itemName = $('itemName');
 const kindLabel = $('kindLabel');
+const ocrBtn = $('ocrBtn');
 const editor = $('editor');
 const source = $('source');
 const statusText = $('status');
@@ -250,7 +255,8 @@ const LETTERBOX_COLOR = '#000';
 
 // ===== 데이터 =====
 // 모임 순서 = items 배열. 항목은 세 종류이고, 공통으로 type과 name을 가진다.
-//   악보:   { type: 'score',   name, image, step: 'x'|'y', left, right, rangesText }
+//   악보:   { type: 'score',   name, image, step: 'x'|'y', left, right, rangesText,
+//             nameEdited, ocr }   nameEdited = 사용자가 제목을 직접 고쳤는지, ocr = 제목 인식 상태
 //   영상:   { type: 'video',   name, url }        url = 영상 파일의 blob 주소
 //   유튜브: { type: 'youtube', name, videoId, link }
 //   PDF:    { type: 'pdf',     name, pages }    pages = 쪽마다 미리 그려 둔 canvas 배열
@@ -330,6 +336,8 @@ async function fileToItem(file) {
     left: 0,
     right: img.naturalWidth,
     rangesText: '',
+    nameEdited: false,
+    ocr: null, // null | 'running' | 'done' | 'failed'
   };
 }
 
@@ -349,6 +357,11 @@ fileInput.addEventListener('change', async () => {
   });
   items.push(...added);
   topError.textContent = failed.join('\n');
+
+  // 새 악보는 뒤에서 제목 인식을 돌린다. 기다리지 않는다(await 없음): 그동안 다른 작업을 할 수 있게
+  for (const item of added) {
+    if (item.type === 'score') recognizeTitle(item, { overwrite: false });
+  }
 
   // 아직 편집 중인 항목이 없으면, 방금 추가한 것 중 손볼 게 남은 첫 항목을 연다
   if (!cur) selectItem(added.find((it) => it.type === 'score') ?? added[0] ?? null);
@@ -399,6 +412,110 @@ ytInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') addYouTube();
 });
 
+// ===== 1-1) 악보 제목 OCR =====
+// 제목은 보통 악보 위쪽 가운데에 가장 큰 글씨로 있다. 그래서 두 단계로 읽는다.
+//   1단계: 위쪽 25% · 가운데 80%만 잘라 통째로 읽고, 줄(line)들 중 가장 키가 큰 줄을 고른다
+//   2단계: 그 줄만 다시 잘라 "한 줄 모드"로 한 번 더 읽는다 (한 줄이라고 알려 주면 더 정확하다)
+// 실험해 보니 1단계만으로는 첫 글자를 틀리는 경우가 있었고, 2단계에서 바로잡혔다.
+const OCR_TOP = 0.25;        // 위에서부터 이만큼(이미지 높이 비율)만 본다
+const OCR_SIDE = 0.1;        // 좌우 각각 이만큼(이미지 폭 비율)은 뺀다. 조성·작곡가 표시가 주로 여기 있다
+const OCR_UPSCALE = 2;       // 작은 글씨도 읽히게 2배로 키워서 넘긴다
+const OCR_MIN_CONFIDENCE = 50; // 이보다 자신 없는 줄은 오선 등을 글자로 잘못 본 것으로 보고 버린다
+
+let ocrWorkerPromise = null; // OCR 엔진은 무거워서 한 번만 만들고 계속 쓴다
+let ocrQueue = Promise.resolve(); // 한 번에 하나씩만 돌리기 위한 줄
+
+function getOcrWorker() {
+  if (!ocrWorkerPromise) {
+    if (typeof Tesseract === 'undefined') {
+      return Promise.reject(new Error('OCR을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.'));
+    }
+    // 'kor+eng': 한글 제목과 영어 제목 모두. 언어 데이터는 처음 한 번 인터넷에서 받는다
+    ocrWorkerPromise = Tesseract.createWorker('kor+eng').catch((err) => {
+      ocrWorkerPromise = null; // 실패하면 다음에 다시 시도할 수 있게
+      throw err;
+    });
+  }
+  return ocrWorkerPromise;
+}
+
+// src의 (sx, sy, sw, sh) 영역을 k배로 키운 새 canvas. 바깥으로 나간 부분은 흰색
+function cropScaled(src, sx, sy, sw, sh, k) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(sw * k));
+  c.height = Math.max(1, Math.round(sh * k));
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  return c;
+}
+
+// 글자(한글·영문·숫자)가 2개 이상인 줄만 제목 후보로 본다
+function letterCount(text) {
+  return (text.match(/[가-힣A-Za-z0-9]/g) || []).length;
+}
+
+async function extractTitle(image) {
+  const worker = await getOcrWorker();
+  const W = image.naturalWidth;
+  const H = image.naturalHeight;
+  const top = cropScaled(image, W * OCR_SIDE, 0, W * (1 - 2 * OCR_SIDE), H * OCR_TOP, OCR_UPSCALE);
+
+  // 1단계: 6 = "글자가 한 덩어리로 있다고 보고 읽기". 3(자동 배치 분석)은 오선 때문에 아무것도 못 찾는 경우가 있었다
+  await worker.setParameters({ tessedit_pageseg_mode: '6' });
+  const { data } = await worker.recognize(top);
+  const candidates = data.lines
+    .map((l) => ({ text: l.text.trim(), conf: l.confidence, box: l.bbox, h: l.bbox.y1 - l.bbox.y0 }))
+    .filter((l) => l.conf >= OCR_MIN_CONFIDENCE && letterCount(l.text) >= 2);
+  if (candidates.length === 0) return null;
+  const best = candidates.reduce((a, b) => (b.h > a.h ? b : a)); // 가장 큰 글씨
+
+  // 2단계: 그 줄만 위아래 여유를 조금 두고 잘라, 7 = "한 줄짜리 글자" 모드로 다시 읽는다
+  const pad = best.h * 0.3;
+  const line = cropScaled(top, best.box.x0 - pad, best.box.y0 - pad,
+    best.box.x1 - best.box.x0 + 2 * pad, best.h + 2 * pad, 1);
+  await worker.setParameters({ tessedit_pageseg_mode: '7' });
+  const second = await worker.recognize(line);
+  const text = second.data.text.replace(/\s+/g, ' ').trim();
+
+  // 2단계 결과가 이상하면(자신 없음, 글자 부족) 1단계 결과를 쓴다
+  if (second.data.confidence >= OCR_MIN_CONFIDENCE && letterCount(text) >= 2) return text;
+  return best.text.replace(/\s+/g, ' ');
+}
+
+// 악보 하나의 제목을 인식해서 넣는다.
+// overwrite=false(자동): 사용자가 그새 제목을 직접 고쳤으면 건드리지 않는다
+// overwrite=true([제목 인식] 버튼): 무조건 바꾼다
+function recognizeTitle(item, { overwrite }) {
+  item.ocr = 'running';
+  refreshOcrUi(item);
+
+  // 앞의 작업이 끝난 뒤에 이어서 실행한다. OCR 엔진 하나를 같이 쓰는데,
+  // 두 작업이 섞이면 한쪽이 바꾼 설정(한 줄 모드 등)이 다른 쪽에 끼어들 수 있어서다
+  ocrQueue = ocrQueue.then(async () => {
+    try {
+      const title = await extractTitle(item.image);
+      item.ocr = 'done';
+      if (title && (overwrite || !item.nameEdited)) item.name = title;
+      if (!title && overwrite) topError.textContent = `제목을 찾지 못했어요: ${displayName(item)}`;
+    } catch (err) {
+      item.ocr = 'failed';
+      topError.textContent = `제목 인식 실패: ${err.message ?? err}`;
+    }
+    refreshOcrUi(item);
+  });
+}
+
+// 인식 상태가 바뀌면 목록과(그 악보를 보고 있다면) 제목 칸을 갱신
+function refreshOcrUi(item) {
+  renderList();
+  if (item === cur) {
+    ocrBtn.disabled = item.ocr === 'running';
+    if (document.activeElement !== itemName) itemName.value = item.name; // 입력 중이면 방해하지 않기
+  }
+}
+
 // ===== 2) 순서 목록 + 드래그로 순서 바꾸기 =====
 function slideCount(item) {
   if (item.step !== 'y') return 0;
@@ -409,7 +526,8 @@ function itemInfo(item) {
   if (item.type === 'video') return '🎬 영상';
   if (item.type === 'youtube') return '▶ 유튜브';
   if (item.type === 'pdf') return `📄 ${item.pages.length}쪽`;
-  return item.step === 'x' ? '좌우 미정' : `${slideCount(item)}장`;
+  const ocr = item.ocr === 'running' ? '제목 인식 중… ' : '';
+  return ocr + (item.step === 'x' ? '좌우 미정' : `${slideCount(item)}장`);
 }
 
 let dragFrom = null; // 끌고 있는 항목의 인덱스
@@ -510,6 +628,8 @@ function selectItem(item) {
   detail.hidden = false;
   itemName.value = item.name;
   kindLabel.textContent = `[${KIND_LABEL[item.type]}]`;
+  ocrBtn.hidden = item.type !== 'score';
+  ocrBtn.disabled = item.ocr === 'running';
   editor.hidden = item.type !== 'score';
   docEditor.hidden = item.type !== 'pdf';
   mediaEditor.hidden = item.type !== 'video' && item.type !== 'youtube';
@@ -545,8 +665,11 @@ function selectItem(item) {
 // 제목 고치기: 입력할 때마다 항목에 저장하고 목록에 반영
 itemName.addEventListener('input', () => {
   cur.name = itemName.value.trim();
+  cur.nameEdited = true; // 직접 고친 제목은 뒤늦게 끝난 자동 인식이 덮어쓰지 않게
   renderList();
 });
+
+ocrBtn.addEventListener('click', () => recognizeTitle(cur, { overwrite: true }));
 
 openYtBtn.addEventListener('click', () => window.open(cur.link, '_blank'));
 
