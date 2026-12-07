@@ -116,6 +116,12 @@
       </div>
       <div class="row">대기화면 윗줄 <input id="standbyLine1"></div>
       <div class="row">대기화면 아랫줄 <input id="standbyLine2"></div>
+      <div class="row">
+        화면 가장자리 여백
+        <input type="range" id="overscan" min="0" max="10" step="0.5" value="0">
+        <span id="overscanValue">0%</span>
+        <small>(발표 모니터에서 가장자리가 잘리면 늘리세요)</small>
+      </div>
       <small>
         발표 창을 발표 모니터로 끌어다 놓고, 발표 창을 더블클릭하면 전체화면이 돼요.<br>
         키보드(이 창이나 발표 창 어디서든): → / PageDown / Space 다음, ← / PageUp 이전,
@@ -208,6 +214,8 @@ const playBtn = $('playBtn');
 const ytWindowBtn = $('ytWindowBtn');
 const standbyLine1 = $('standbyLine1');
 const standbyLine2 = $('standbyLine2');
+const overscanInput = $('overscan');
+const overscanValue = $('overscanValue');
 const itemList = $('itemList');
 const detail = $('detail');
 const itemName = $('itemName');
@@ -948,8 +956,8 @@ openShowBtn.addEventListener('click', () => {
   const doc = showWin.document;
   doc.title = '발표 화면';
   doc.body.style.cssText = 'margin:0; background:#000; overflow:hidden; cursor:none;';
-  // 모든 층을 같은 자리(창 전체)에 겹쳐 놓는다
-  const fill = 'position:absolute; inset:0; display:block; width:100vw; height:100vh; border:0; background:#000;';
+  // 모든 층을 같은 자리에 겹쳐 놓는다. 위치·크기는 applyOverscan()이 정한다
+  const fill = 'position:absolute; display:block; border:0; background:#000;';
 
   const canvas = doc.createElement('canvas');
   canvas.width = SLIDE_W;
@@ -974,6 +982,7 @@ openShowBtn.addEventListener('click', () => {
 
   doc.body.replaceChildren(canvas, video, frame, cover); // 뒤에 넣은 것이 위에 그려진다
   show = { canvas, video, frame, cover };
+  applyOverscan();
   loadedMedia = null;
   onScreen = undefined; // 아직 아무것도 안 나간 상태 (첫 화면은 페이드 없이 바로)
 
@@ -1272,6 +1281,32 @@ standbyLine1.addEventListener('input', () => {
   drawShow();
 });
 standbyLine2.addEventListener('input', drawShow);
+
+// 화면 가장자리 여백(오버스캔 보정).
+// 오래된 모니터·TV는 화면 가장자리를 조금 잘라서 보여 준다(overscan).
+// 그래서 발표 창의 모든 층을 상하좌우로 p%씩 안쪽으로 줄여, 잘리는 부분을 검은 여백으로 비워 둔다.
+// 모니터는 매주 같으니 값은 브라우저에 기억해 둔다
+const OVERSCAN_KEY = 'score-slides.overscan';
+
+function applyOverscan() {
+  const p = Number(overscanInput.value);
+  overscanValue.textContent = `${p}%`;
+  if (!isShowOpen()) return;
+  for (const el of [show.canvas, show.video, show.frame, show.cover]) {
+    // 가로는 창 폭(vw)의 p%, 세로는 창 높이(vh)의 p%씩 띄운다
+    el.style.left = `${p}vw`;
+    el.style.top = `${p}vh`;
+    el.style.width = `${100 - 2 * p}vw`;
+    el.style.height = `${100 - 2 * p}vh`;
+  }
+}
+
+overscanInput.value = loadSaved(OVERSCAN_KEY, '0');
+applyOverscan();
+overscanInput.addEventListener('input', () => {
+  save(OVERSCAN_KEY, overscanInput.value);
+  applyOverscan();
+});
 
 // ===== 키보드 =====
 // 발표 조작 키. 이 창과 발표 창 양쪽의 keydown이 여기로 온다
