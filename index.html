@@ -305,6 +305,35 @@ function loadImage(file) {
     img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(`${file.name}: 이미지를 읽지 못했어요.`)); };
     img.src = url; // onload를 먼저 걸고 나서 src를 넣는다
+  }).then((img) => (file.type === 'image/jpeg' ? img : flattenOnWhite(img)));
+}
+
+// 배경이 투명한 PNG 등은 투명한 곳이 발표 화면의 검은 바탕으로 비쳐 보이고,
+// 오선 인식에서도 투명 픽셀(RGBA 0,0,0,0)이 검은색으로 읽힌다.
+// 그래서 불러올 때 한 번 흰 바탕 위에 합쳐서, 이후로는 불투명한 이미지만 다루게 한다.
+// 투명한 픽셀이 하나도 없으면 원본을 그대로 쓴다 (JPEG는 원래 투명도가 없어서 검사도 건너뜀)
+function flattenOnWhite(img) {
+  const c = document.createElement('canvas');
+  c.width = img.naturalWidth;
+  c.height = img.naturalHeight;
+  const g = c.getContext('2d');
+  g.drawImage(img, 0, 0);
+  const data = g.getImageData(0, 0, c.width, c.height).data;
+  let opaque = true;
+  for (let i = 3; i < data.length; i += 4) if (data[i] < 255) { opaque = false; break; }
+  if (opaque) return img;
+  g.globalCompositeOperation = 'destination-over'; // 이미 그린 그림 "뒤에" 칠한다
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, c.width, c.height);
+  return new Promise((resolve, reject) => {
+    c.toBlob((blob) => {
+      if (!blob) { reject(new Error('이미지 배경을 흰색으로 바꾸지 못했어요.')); return; }
+      const url = URL.createObjectURL(blob);
+      const out = new Image();
+      out.onload = () => { URL.revokeObjectURL(url); resolve(out); };
+      out.onerror = () => { URL.revokeObjectURL(url); reject(new Error('이미지 배경을 흰색으로 바꾸지 못했어요.')); };
+      out.src = url;
+    }, 'image/png');
   });
 }
 
