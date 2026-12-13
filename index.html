@@ -272,6 +272,9 @@ const MIN_BAND_SCREEN_PX = 15;
 const SLIDE_W = 1920;
 const SLIDE_H = 1080;
 const LETTERBOX_COLOR = '#000';
+// 악보 슬라이드가 16:9보다 조금 길 때, 세로를 이 비율까지는 눌러서 화면에 꽉 채운다 (0.85 = 최대 15% 줄임).
+// 그보다 더 길면 그때부터는 가로세로를 같이 줄이고 좌우에 레터박스가 생긴다
+const MAX_SQUASH = 0.85;
 
 // ===== 데이터 =====
 // 모임 순서 = items 배열. 항목은 세 종류이고, 공통으로 type과 name을 가진다.
@@ -305,13 +308,14 @@ function loadImage(file) {
     img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(`${file.name}: 이미지를 읽지 못했어요.`)); };
     img.src = url; // onload를 먼저 걸고 나서 src를 넣는다
-  }).then((img) => (file.type === 'image/jpeg' ? img : flattenOnWhite(img)));
+  }).then(flattenOnWhite);
 }
 
 // 배경이 투명한 PNG 등은 투명한 곳이 발표 화면의 검은 바탕으로 비쳐 보이고,
 // 오선 인식에서도 투명 픽셀(RGBA 0,0,0,0)이 검은색으로 읽힌다.
 // 그래서 불러올 때 한 번 흰 바탕 위에 합쳐서, 이후로는 불투명한 이미지만 다루게 한다.
-// 투명한 픽셀이 하나도 없으면 원본을 그대로 쓴다 (JPEG는 원래 투명도가 없어서 검사도 건너뜀)
+// 투명한 픽셀이 하나도 없으면 원본을 그대로 쓴다.
+// 파일 형식(type)은 믿지 않고 실제 픽셀을 본다. 확장자만 .jpg인 PNG도 있어서
 function flattenOnWhite(img) {
   const c = document.createElement('canvas');
   c.width = img.naturalWidth;
@@ -747,32 +751,33 @@ maxPerSlide.value = loadSaved(MAX_PER_SLIDE_KEY, '4');
 
 // 조각 n개 → 슬라이드별 조각 번호 묶음 [[0,1,2], [3,4], ...] (위에서부터 이어진 묶음만)
 // spanHeight(i, j) = i번~j번 조각을 한 장에 담았을 때의 높이 (위아래 여백을 걷어 낸 높이)
-// 먼저 앞에서부터 꽉꽉 채워(greedy) 최소 장수 k를 구한다.
-// 그런데 그대로 쓰면 7줄 → 3+3+1처럼 마지막 장이 휑할 수 있어서,
-// 같은 k장으로 줄 수를 고르게(3+2+2) 나눠 보고, 그게 화면에 들어가면 그걸 쓴다
+// 한 장에 최대 maxPer줄. 나누는 방법마다 아래 순서로 비교해서 가장 좋은 것을 고른다
+//   1. 오선이 하나뿐인 장이 적을수록 (한 줄짜리 슬라이드는 너무 휑하다)
+//   2. 가장 긴 장이 덜 길수록 (16:9에 들어가면 모두 같은 값. 넘치면 세로를 누르거나 작게 그려야 한다)
+//   3. 장수가 적을수록
+//   4. 가장 긴 장의 높이가 낮을수록 (같은 장수면 고르게: 7줄 → 3+3+1보다 3+2+2)
+// 앞에서부터 i개를 나누는 가장 좋은 방법을 차례로 구한다(동적 계획법). 조각은 많아야 수십 개라 빠르다
 function packBands(n, spanHeight, maxH, maxPer) {
-  const greedy = [];
-  let group = [];
-  for (let i = 0; i < n; i++) {
-    if (group.length && (spanHeight(group[0], i) > maxH || group.length >= maxPer)) {
-      greedy.push(group);
-      group = [];
+  if (n === 0) return [];
+  const better = (a, b) => {
+    for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return a[k] < b[k];
+    return false;
+  };
+  const best = [{ cost: [0, 1, 0, 0], groups: [] }]; // best[i] = 조각 0..i-1을 나누는 가장 좋은 방법
+  for (let i = 1; i <= n; i++) {
+    let pick = null;
+    for (let len = 1; len <= Math.min(maxPer, i); len++) {
+      const prev = best[i - len];
+      const h = spanHeight(i - len, i - 1);
+      const over = Math.max(1, h / maxH);
+      const cost = [prev.cost[0] + (len === 1 ? 1 : 0), Math.max(prev.cost[1], over), prev.cost[2] + 1, Math.max(prev.cost[3], h)];
+      if (!pick || better(cost, pick.cost)) {
+        pick = { cost, groups: [...prev.groups, Array.from({ length: len }, (_, j) => i - len + j)] };
+      }
     }
-    group.push(i);
+    best.push(pick);
   }
-  if (group.length) greedy.push(group);
-
-  const k = greedy.length;
-  const even = [];
-  let start = 0;
-  for (let g = 0; g < k; g++) {
-    const size = Math.floor(n / k) + (g < n % k ? 1 : 0);
-    even.push(Array.from({ length: size }, (_, j) => start + j));
-    start += size;
-  }
-  const fits = even.every((gr) => gr.length <= maxPer
-    && (gr.length === 1 || spanHeight(gr[0], gr[gr.length - 1]) <= maxH));
-  return fits ? even : greedy;
+  return best[n].groups;
 }
 
 function autoSplit(item) {
@@ -990,7 +995,9 @@ function renderStepY(ctx, s) {
     ctx.lineWidth = 2 * s;
     ctx.strokeRect(left, top, w, bottom - top);
     ctx.fillStyle = 'rgb(30, 120, 255)';
-    const tall = bottom - top > maxFitHeight(cur) ? ' (16:9보다 김 → 작게 표시됨)' : '';
+    const h = bottom - top;
+    const tall = h > maxFitHeight(cur) / MAX_SQUASH ? ' (16:9보다 많이 김 → 작게 표시됨)'
+      : h > maxFitHeight(cur) ? ' (16:9보다 조금 김 → 세로를 살짝 줄여 표시)' : '';
     ctx.fillText(`${i + 1}${tall}`, left + 4 * s, top + 4 * s);
   });
 
@@ -1144,14 +1151,17 @@ function parseRangesLenient(text, maxY) {
 // 원본 src의 (sx, sy, sw, sh) 영역을 1920x1080 ctx에 그린다.
 // 비율을 유지한 채 들어가는 가장 큰 크기로 키우고(contain), 남는 공간은 레터박스로 채운다.
 // 악보 구간, PDF 쪽 모두 이걸로 그린다.
-function drawContain(ctx, src, sx, sy, sw, sh) {
+// squash(1 이하)를 주면 세로를 그 비율까지 눌러서라도 화면을 채운다. 악보 슬라이드만 쓴다
+function drawContain(ctx, src, sx, sy, sw, sh, squash = 1) {
   ctx.fillStyle = LETTERBOX_COLOR;
   ctx.fillRect(0, 0, SLIDE_W, SLIDE_H);
 
-  // 가로로 맞출 때와 세로로 맞출 때의 배율 중 작은 쪽을 써야 넘치지 않는다
-  const fit = Math.min(SLIDE_W / sw, SLIDE_H / sh);
-  const drawW = sw * fit;
-  const drawH = sh * fit;
+  // 가로 배율: 가로로 꽉 채우되, 세로를 최대한 눌러도(squash) 넘치면 그만큼 줄인다
+  // 세로 배율: 가로 배율과 같게 하되, 넘치면 화면 높이에 맞춰 누른다 (squash 범위 안)
+  const fitX = Math.min(SLIDE_W / sw, SLIDE_H / (sh * squash));
+  const fitY = Math.min(fitX, SLIDE_H / sh);
+  const drawW = sw * fitX;
+  const drawH = sh * fitY;
   const x = (SLIDE_W - drawW) / 2;
   const y = (SLIDE_H - drawH) / 2;
 
@@ -1162,7 +1172,7 @@ function drawContain(ctx, src, sx, sy, sw, sh) {
 
 // 곡의 [left, right) × [top, bottom) 영역 = 슬라이드 한 장
 function drawSlide(ctx, song, top, bottom) {
-  drawContain(ctx, song.image, song.left, top, song.right - song.left, bottom - top);
+  drawContain(ctx, song.image, song.left, top, song.right - song.left, bottom - top, MAX_SQUASH);
 }
 
 // PDF의 한 쪽 = 슬라이드 한 장
